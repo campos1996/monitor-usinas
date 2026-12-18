@@ -17,7 +17,6 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
-from scipy import stats
 
 st.set_page_config(page_title="Monitor de Usinas", page_icon="🌾", layout="wide")
 
@@ -184,6 +183,61 @@ def ordem_desc(v, s):
     if pd.isna(v) or s.empty:
         return "–"
     return f"{int((s > v).sum()) + 1}º maior de {len(s)}"
+
+
+# --------------------------------------------------------------------------------------
+# Estatística inferencial só com numpy (sem depender do scipy)
+# --------------------------------------------------------------------------------------
+def _t_cdf(t, gl):
+    """Função de distribuição da t de Student por integração numérica (Simpson)."""
+    a = abs(float(t))
+    if a == 0:
+        return 0.5
+    xs = np.linspace(0, a, 4001)
+    from math import lgamma, pi, sqrt, exp
+    c = exp(lgamma((gl + 1) / 2) - lgamma(gl / 2)) / sqrt(gl * pi)
+    f = c * (1 + xs ** 2 / gl) ** (-(gl + 1) / 2)
+    h = xs[1] - xs[0]
+    area = h / 3 * (f[0] + f[-1] + 4 * f[1:-1:2].sum() + 2 * f[2:-1:2].sum())
+    return 0.5 + area if t > 0 else 0.5 - area
+
+
+def _t_ppf(q, gl):
+    """Quantil da t de Student por bisseção."""
+    lo, hi = 0.0, 200.0
+    for _ in range(80):
+        m = (lo + hi) / 2
+        if _t_cdf(m, gl) < q:
+            lo = m
+        else:
+            hi = m
+    return (lo + hi) / 2
+
+
+class _Reg:
+    pass
+
+
+def regressao_linear(x, y):
+    """Mínimos quadrados ordinários: inclinação, intercepto, R e p-valor (teste t da inclinação)."""
+    n = len(x)
+    xm, ym = x.mean(), y.mean()
+    sxx, sxy, syy = ((x - xm) ** 2).sum(), ((x - xm) * (y - ym)).sum(), ((y - ym) ** 2).sum()
+    r = _Reg()
+    r.slope = sxy / sxx
+    r.intercept = ym - r.slope * xm
+    r.rvalue = sxy / np.sqrt(sxx * syy) if syy > 0 else 0.0
+    if n > 2 and abs(r.rvalue) < 1:
+        t = r.rvalue * np.sqrt((n - 2) / (1 - r.rvalue ** 2))
+        r.pvalue = 2 * (1 - _t_cdf(abs(t), n - 2))
+    else:
+        r.pvalue = 0.0
+    return r
+
+
+def spearman(x, y):
+    rx, ry = pd.Series(x).rank().to_numpy(), pd.Series(y).rank().to_numpy()
+    return regressao_linear(rx, ry).rvalue
 
 
 # --------------------------------------------------------------------------------------
@@ -453,12 +507,12 @@ with aba_graficos:
             x, y = d[kx].to_numpy(float), d[ky].to_numpy(float)
             tem_reg = bool(n >= 3 and np.ptp(x) > 0)
             if tem_reg:
-                reg = stats.linregress(x, y)
+                reg = regressao_linear(x, y)
                 esp = reg.intercept + reg.slope * x
                 res = y - esp
                 sd = res.std(ddof=2)
                 z = res / sd if sd > 0 else np.zeros(n)
-                rho, p_rho = stats.spearmanr(x, y)
+                rho = spearman(x, y)
             else:
                 esp = res = z = np.full(n, np.nan)
             d = d.assign(esp=esp, res=res, z=z)
@@ -478,7 +532,7 @@ with aba_graficos:
                 gy = reg.intercept + reg.slope * gx
                 sxx = ((x - x.mean()) ** 2).sum()
                 se = np.sqrt((res ** 2).sum() / (n - 2) * (1 / n + (gx - x.mean()) ** 2 / sxx))
-                tc = stats.t.ppf(0.975, n - 2)
+                tc = _t_ppf(0.975, n - 2)
                 banda = (gx, gy, gy - tc * se, gy + tc * se)
                 ys += [banda[2].min(), banda[3].max()]
             px_pad = (max(xs) - min(xs)) * 0.1 or abs(max(xs)) * 0.1 or 1
